@@ -29,6 +29,10 @@ class SourceQualityStats {
     this.probeSuccess = 0,
     this.probeFailure = 0,
     this.lastProbeAtMs,
+    this.startupEwmaMs,
+    this.rebufferRatioEwma,
+    this.playbackSuccess = 0,
+    this.playbackFailure = 0,
     this.updatedAtMs,
   });
 
@@ -52,12 +56,22 @@ class SourceQualityStats {
   static const double _throughputWorstBps = 1e6;
   static const double _throughputBestBps = 10e6;
 
-  // The video server's speed predicts smooth playback best, so it dominates.
-  static const double _searchWeight = 0.15;
-  static const double _resolveWeight = 0.20;
-  static const double _ttfbWeight = 0.10;
-  static const double _throughputWeight = 0.35;
-  static const double _reliabilityWeight = 0.20;
+  static const double _startupBestMs = 1000;
+  static const double _startupWorstMs = 10000;
+
+  // Share of viewing time spent stalled; 10% is already unwatchable.
+  static const double _rebufferBest = 0.0;
+  static const double _rebufferWorst = 0.10;
+
+  // What viewers actually experienced (stalls, startup) and the video
+  // server's speed predict smooth playback best, so they dominate.
+  static const double _searchWeight = 0.10;
+  static const double _resolveWeight = 0.15;
+  static const double _ttfbWeight = 0.05;
+  static const double _throughputWeight = 0.25;
+  static const double _startupWeight = 0.10;
+  static const double _rebufferWeight = 0.20;
+  static const double _reliabilityWeight = 0.15;
 
   /// Search request round trip to the source site (includes rule parsing).
   double? searchLatencyEwmaMs;
@@ -78,6 +92,12 @@ class SourceQualityStats {
   /// Download speed divided by the stream bitrate, when the bitrate is known.
   double? headroomEwma;
 
+  /// Time from opening the media to the first frame, as seen in the player.
+  double? startupEwmaMs;
+
+  /// Share of viewing time spent stalled, from real playback sessions.
+  double? rebufferRatioEwma;
+
   int searchSuccess;
   int searchFailure;
   int resolveSuccess;
@@ -85,6 +105,8 @@ class SourceQualityStats {
   int probeSuccess;
   int probeFailure;
   int? lastProbeAtMs;
+  int playbackSuccess;
+  int playbackFailure;
   int? updatedAtMs;
 
   int get totalAttempts =>
@@ -93,13 +115,17 @@ class SourceQualityStats {
       resolveSuccess +
       resolveFailure +
       probeSuccess +
-      probeFailure;
+      probeFailure +
+      playbackSuccess +
+      playbackFailure;
 
   /// Success rate with Laplace smoothing, or null without any attempts.
   double? get reliability {
     final total = totalAttempts;
     if (total == 0) return null;
-    return (searchSuccess + resolveSuccess + probeSuccess + 1) / (total + 2);
+    final successes =
+        searchSuccess + resolveSuccess + probeSuccess + playbackSuccess;
+    return (successes + 1) / (total + 2);
   }
 
   /// Score in 0..1 for the video server's download speed, or null.
@@ -142,6 +168,20 @@ class SourceQualityStats {
     if (throughput != null) {
       weighted += _throughputWeight * throughput;
       weights += _throughputWeight;
+    }
+    final startup = startupEwmaMs;
+    if (startup != null) {
+      weighted +=
+          _startupWeight *
+          _linearScore(startup, _startupBestMs, _startupWorstMs);
+      weights += _startupWeight;
+    }
+    final rebuffer = rebufferRatioEwma;
+    if (rebuffer != null) {
+      weighted +=
+          _rebufferWeight *
+          _linearScore(rebuffer, _rebufferBest, _rebufferWorst);
+      weights += _rebufferWeight;
     }
     if (weights == 0) return null;
     final rate = reliability;
@@ -206,6 +246,27 @@ class SourceQualityStats {
     lastProbeAtMs = updatedAtMs;
   }
 
+  /// Records one playback session. [startup] and [rebufferRatio] are null
+  /// when that part could not be measured.
+  void addPlaybackSample({
+    Duration? startup,
+    double? rebufferRatio,
+    bool failed = false,
+  }) {
+    if (failed) {
+      playbackFailure++;
+    } else {
+      playbackSuccess++;
+      if (startup != null) {
+        startupEwmaMs = _ewma(startupEwmaMs, startup.inMilliseconds.toDouble());
+      }
+      if (rebufferRatio != null) {
+        rebufferRatioEwma = _ewma(rebufferRatioEwma, rebufferRatio);
+      }
+    }
+    _touch();
+  }
+
   void _touch() => updatedAtMs = DateTime.now().millisecondsSinceEpoch;
 
   static double _ewma(double? previous, double sample) => previous == null
@@ -233,6 +294,10 @@ class SourceQualityStats {
     'probeSuccess': probeSuccess,
     'probeFailure': probeFailure,
     'lastProbeAtMs': lastProbeAtMs,
+    'startupEwmaMs': startupEwmaMs,
+    'rebufferRatioEwma': rebufferRatioEwma,
+    'playbackSuccess': playbackSuccess,
+    'playbackFailure': playbackFailure,
     'updatedAtMs': updatedAtMs,
   };
 
@@ -255,6 +320,10 @@ class SourceQualityStats {
       probeSuccess: asInt(json['probeSuccess']) ?? 0,
       probeFailure: asInt(json['probeFailure']) ?? 0,
       lastProbeAtMs: asInt(json['lastProbeAtMs']),
+      startupEwmaMs: asDouble(json['startupEwmaMs']),
+      rebufferRatioEwma: asDouble(json['rebufferRatioEwma']),
+      playbackSuccess: asInt(json['playbackSuccess']) ?? 0,
+      playbackFailure: asInt(json['playbackFailure']) ?? 0,
       updatedAtMs: asInt(json['updatedAtMs']),
     );
   }
@@ -344,6 +413,20 @@ class SourceQualityTracker {
 
   void recordProbeFailure(String sourceName) =>
       _update(sourceName, (stats) => stats.addProbeFailure());
+
+  void recordPlayback(
+    String sourceName, {
+    Duration? startup,
+    double? rebufferRatio,
+    bool failed = false,
+  }) => _update(
+    sourceName,
+    (stats) => stats.addPlaybackSample(
+      startup: startup,
+      rebufferRatio: rebufferRatio,
+      failed: failed,
+    ),
+  );
 
   /// Whether enough time passed since this source's last speed test, so
   /// switching episodes does not re-download test data every time.

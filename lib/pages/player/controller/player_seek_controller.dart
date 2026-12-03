@@ -62,6 +62,7 @@ class PlayerSeekController {
         return;
       }
       try {
+        _playback.healthMonitor?.notifySeek();
         await player.seek(normalizedTarget);
       } catch (_) {
         return;

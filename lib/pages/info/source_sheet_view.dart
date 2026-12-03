@@ -55,6 +55,12 @@ class _SourceSearchGroup {
     if (headroom != null) parts.add('码率余量 ${headroom.toStringAsFixed(1)}x');
     final ttfb = stats.mediaTtfbEwmaMs;
     if (ttfb != null) parts.add('视频首字节 ${formatLatency(ttfb.round())}');
+    final startup = stats.startupEwmaMs;
+    if (startup != null) parts.add('起播 ${formatLatency(startup.round())}');
+    final rebuffer = stats.rebufferRatioEwma;
+    if (rebuffer != null) {
+      parts.add('卡顿占比 ${(rebuffer * 100).toStringAsFixed(1)}%');
+    }
     final reliability = stats.reliability;
     if (reliability != null) {
       parts.add('成功率 ${(reliability * 100).round()}%');

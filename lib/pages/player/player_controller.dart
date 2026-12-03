@@ -17,6 +17,8 @@ import 'package:kazumi/pages/player/controller/player_syncplay_controller.dart';
 import 'package:kazumi/pages/player/controller/player_screenshot_controller.dart';
 import 'package:kazumi/services/storage/storage.dart';
 import 'package:kazumi/services/logging/logger.dart';
+import 'package:kazumi/services/network/source_quality.dart';
+import 'package:kazumi/services/player/playback_health_monitor.dart';
 import 'package:kazumi/services/shaders/shader_asset_service.dart';
 import 'package:kazumi/pages/download/download_controller.dart';
 import 'package:kazumi/services/player/audio_controller.dart';
@@ -216,6 +218,9 @@ class PlayerController implements Disposable {
         canInstall: () => initialization.isActive,
         offset: params.offset,
         videoSourceFormat: params.videoSourceFormat,
+        healthMonitor: params.isLocalPlayback
+            ? null
+            : _createHealthMonitor(params.pluginName),
       );
     } catch (e) {
       if (initialization.isStale) {
@@ -295,6 +300,22 @@ class PlayerController implements Disposable {
     }
     return true;
   }
+
+  /// Feeds startup time and stalls of online playback into the source's
+  /// network quality stats.
+  PlaybackHealthMonitor _createHealthMonitor(String pluginName) =>
+      PlaybackHealthMonitor(
+        measureStartup: GStorage.getSetting(SettingsKeys.autoPlay),
+        onReport: (report) {
+          KazumiLogger().i('PlayerController: $pluginName $report');
+          SourceQualityTracker.instance.recordPlayback(
+            pluginName,
+            startup: report.startup,
+            rebufferRatio: report.rebufferRatio,
+            failed: report.startupFailed,
+          );
+        },
+      );
 
   bool _ownsInitialization(AsyncSession initialization, Player player) {
     return initialization.isActive && playback.isCurrentPlayer(player);

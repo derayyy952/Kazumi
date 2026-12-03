@@ -1,5 +1,6 @@
 // ignore_for_file: library_private_types_in_public_api
 
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -13,6 +14,7 @@ import 'package:kazumi/services/logging/logger.dart';
 import 'package:kazumi/services/network/proxy_utils.dart';
 import 'package:kazumi/services/network/system_proxy_service.dart';
 import 'package:kazumi/services/player/playback_cache_policy.dart';
+import 'package:kazumi/services/player/playback_health_monitor.dart';
 import 'package:kazumi/services/player/player_error_mapper.dart';
 import 'package:kazumi/services/storage/storage.dart';
 import 'package:kazumi/services/video_source/video_source_format.dart';
@@ -74,6 +76,9 @@ abstract class _PlayerPlaybackController with Store {
 
   _OwnedPlayer? _ownedPlayer;
   Player? get mediaPlayer => _ownedPlayer?.player;
+
+  /// Watches the current player for startup time and stalls, if requested.
+  PlaybackHealthMonitor? healthMonitor;
   VideoController? videoController;
 
   final AsyncSerialQueue _prefetchWrites = AsyncSerialQueue();
@@ -164,6 +169,7 @@ abstract class _PlayerPlaybackController with Store {
       return;
     }
     try {
+      healthMonitor?.notifySeek();
       await player.seek(Duration.zero);
       if (!isCurrentPlayer(player)) {
         return;
@@ -272,6 +278,7 @@ abstract class _PlayerPlaybackController with Store {
     required bool Function() canInstall,
     int offset = 0,
     VideoSourceFormat videoSourceFormat = VideoSourceFormat.auto,
+    PlaybackHealthMonitor? healthMonitor,
   }) async {
     startOffset = offset;
     superResolutionMode = SuperResolutionMode.fromStorageValue(
@@ -456,6 +463,11 @@ abstract class _PlayerPlaybackController with Store {
         }
       }
 
+      if (healthMonitor != null) {
+        // Owned from here on, so stop() reports it even if open() hangs.
+        this.healthMonitor = healthMonitor;
+        healthMonitor.attach(player);
+      }
       await player.open(
         Media(videoUrl(),
             start: Duration(seconds: offset), httpHeaders: httpHeaders),
@@ -471,6 +483,11 @@ abstract class _PlayerPlaybackController with Store {
 
       return player;
     } catch (error, stackTrace) {
+      if (healthMonitor != null && identical(this.healthMonitor, healthMonitor)) {
+        healthMonitor.markOpenFailed();
+        this.healthMonitor = null;
+        unawaited(healthMonitor.finish());
+      }
       if (identical(_ownedPlayer, candidate)) {
         cachePolicy.stopWatching();
         _ownedPlayer = null;
@@ -615,6 +632,10 @@ abstract class _PlayerPlaybackController with Store {
   }
 
   Future<void> stop() async {
+    // Finish before disposal so teardown events are not taken as stalls.
+    final monitor = healthMonitor;
+    healthMonitor = null;
+    final monitorFinished = monitor?.finish() ?? Future<void>.value();
     cachePolicy.stopWatching();
     final ownedPlayer = _ownedPlayer;
     _ownedPlayer = null;
@@ -624,6 +645,7 @@ abstract class _PlayerPlaybackController with Store {
     // media_kit stops playback as part of disposal before releasing native
     // resources. Debug subscriptions can be cancelled concurrently.
     await Future.wait([
+      monitorFinished,
       ownedPlayer?.dispose() ?? Future<void>.value(),
       _cancelDebugInfo(),
     ]);
