@@ -9,12 +9,14 @@ class _SourceSearchGroup {
     required this.keyword,
     required this.status,
     required this.results,
+    this.quality,
   });
 
   final String name;
   final String keyword;
   final PluginSearchStatus status;
   final List<SearchItem> results;
+  final SourceQualityStats? quality;
 
   bool get isSearching => status == PluginSearchStatus.pending;
   bool get hasResults =>
@@ -28,6 +30,31 @@ class _SourceSearchGroup {
         PluginSearchStatus.error => '检索失败',
         PluginSearchStatus.captcha => '需要验证',
       };
+
+  /// Latency of the most recent search, shown while it is meaningful.
+  int? get searchLatencyMs => switch (status) {
+        PluginSearchStatus.success ||
+        PluginSearchStatus.noResult ||
+        PluginSearchStatus.captcha =>
+          quality?.lastSearchLatencyMs,
+        _ => null,
+      };
+
+  String get qualityDescription {
+    final stats = quality;
+    final score = stats?.score;
+    if (stats == null || score == null) return '暂无网络数据';
+    final parts = <String>['网络评分 ${displayScore(score)}'];
+    final search = stats.searchLatencyEwmaMs;
+    if (search != null) parts.add('检索平均 ${formatLatency(search.round())}');
+    final resolve = stats.resolveLatencyEwmaMs;
+    if (resolve != null) parts.add('解析平均 ${formatLatency(resolve.round())}');
+    final reliability = stats.reliability;
+    if (reliability != null) {
+      parts.add('成功率 ${(reliability * 100).round()}%');
+    }
+    return parts.join(' · ');
+  }
 }
 
 enum _SourceDisplay { preview, expanded, collapsed }
@@ -37,6 +64,7 @@ class _SourceSheetView extends StatefulWidget {
     required this.keyword,
     required this.groups,
     required this.firstResultSource,
+    this.recommendedSource,
     required this.onSourceSearch,
     required this.onSourceAliasSearch,
     required this.onRetry,
@@ -49,6 +77,7 @@ class _SourceSheetView extends StatefulWidget {
   final String keyword;
   final List<_SourceSearchGroup> groups;
   final String? firstResultSource;
+  final String? recommendedSource;
   final ValueChanged<String> onSourceSearch;
   final ValueChanged<String> onSourceAliasSearch;
   final ValueChanged<String> onRetry;
@@ -185,6 +214,8 @@ class _SourceSheetViewState extends State<_SourceSheetView> {
         ? Duration.zero
         : _expandDuration;
 
+    final recommended = widget.recommendedSource == group.name;
+
     void toggle() => _setDisplay(group.name,
         collapsed ? _SourceDisplay.preview : _SourceDisplay.collapsed);
 
@@ -200,7 +231,9 @@ class _SourceSheetViewState extends State<_SourceSheetView> {
                   header: true,
                   button: true,
                   expanded: !collapsed,
-                  label: '来源规则：${group.name}，${group.statusLabel}',
+                  label: '来源规则：${group.name}，${group.statusLabel}，'
+                      '${group.qualityDescription}'
+                      '${recommended ? '，推荐' : ''}',
                   onTap: toggle,
                   excludeSemantics: true,
                   child: Material(
@@ -215,13 +248,25 @@ class _SourceSheetViewState extends State<_SourceSheetView> {
                           child: Row(
                             children: [
                               Expanded(
-                                  child: Text(
-                                group.name,
-                                style: theme.textTheme.labelLarge?.copyWith(
-                                  color: colors.onSurfaceVariant,
+                                child: Row(
+                                  children: [
+                                    Flexible(
+                                        child: Text(
+                                      group.name,
+                                      style: theme.textTheme.labelLarge
+                                          ?.copyWith(
+                                        color: colors.onSurfaceVariant,
+                                      ),
+                                    )),
+                                    if (recommended) ...[
+                                      const SizedBox(width: 8),
+                                      _buildRecommendedChip(),
+                                    ],
+                                  ],
                                 ),
-                              )),
+                              ),
                               const SizedBox(width: 8),
+                              _buildQualityBadge(group),
                               Text(
                                 group.statusLabel,
                                 style: theme.textTheme.labelMedium?.copyWith(
@@ -347,6 +392,66 @@ class _SourceSheetViewState extends State<_SourceSheetView> {
           ),
         ],
       ],
+    );
+  }
+
+  Widget _buildRecommendedChip() {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    return Tooltip(
+      message: '网络评分最高的来源',
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+        decoration: BoxDecoration(
+          color: colors.primaryContainer,
+          borderRadius: BorderRadius.circular(6),
+        ),
+        child: Text(
+          '推荐',
+          style: theme.textTheme.labelSmall
+              ?.copyWith(color: colors.onPrimaryContainer),
+        ),
+      ),
+    );
+  }
+
+  Color _tierColor(SourceQualityTier tier) {
+    final colors = Theme.of(context).colorScheme;
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    return switch (tier) {
+      SourceQualityTier.good =>
+        dark ? Colors.green.shade300 : Colors.green.shade700,
+      SourceQualityTier.fair =>
+        dark ? Colors.amber.shade300 : Colors.orange.shade800,
+      SourceQualityTier.poor => colors.error,
+    };
+  }
+
+  /// Colored dot for the overall tier plus this search's latency.
+  Widget _buildQualityBadge(_SourceSearchGroup group) {
+    final tier = group.quality?.tier;
+    if (tier == null || group.isSearching) return const SizedBox.shrink();
+    final theme = Theme.of(context);
+    final color = _tierColor(tier);
+    final latency = group.searchLatencyMs;
+    return Padding(
+      padding: const EdgeInsets.only(right: 8),
+      child: Tooltip(
+        message: group.qualityDescription,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.circle, size: 8, color: color),
+            if (latency != null) ...[
+              const SizedBox(width: 4),
+              Text(
+                formatLatency(latency),
+                style: theme.textTheme.labelSmall?.copyWith(color: color),
+              ),
+            ],
+          ],
+        ),
+      ),
     );
   }
 

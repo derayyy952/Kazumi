@@ -72,9 +72,11 @@ class WebViewVideoSourceService implements IVideoSourceService {
     }
 
     var didStartLoad = false;
+    final stopwatch = Stopwatch();
     try {
       request.throwIfNotCurrent(_activeRequest);
       didStartLoad = true;
+      stopwatch.start();
       await _webview!.loadUrl(
         episodeUrl,
         useLegacyParser,
@@ -102,6 +104,7 @@ class WebViewVideoSourceService implements IVideoSourceService {
         offset: event.offset,
         type: VideoSourceType.online,
         format: event.format,
+        resolveDuration: stopwatch.elapsed,
       );
     } catch (e) {
       if (e is VideoSourceCancelledException) {

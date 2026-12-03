@@ -21,6 +21,7 @@ import 'package:kazumi/plugins/anti_crawler_config.dart';
 import 'package:kazumi/plugins/plugins.dart';
 import 'package:kazumi/plugins/plugins_controller.dart';
 import 'package:kazumi/services/logging/logger.dart';
+import 'package:kazumi/services/network/source_quality.dart';
 import 'package:kazumi/services/plugin/captcha_verification_service.dart';
 import 'package:kazumi/services/plugin/plugin_search_service.dart';
 import 'package:kazumi/services/plugin/rule_engine_models.dart'
@@ -186,6 +187,7 @@ class _SourceSheetState extends State<SourceSheet> with KazumiDialogOwner {
                 status: widget.infoController.pluginSearchStatus[plugin.name] ??
                     PluginSearchStatus.pending,
                 results: <SearchItem>[],
+                quality: SourceQualityTracker.instance.statsFor(plugin.name),
               ),
           };
           final seenBySource = <String, Set<String>>{};
@@ -201,10 +203,18 @@ class _SourceSheetState extends State<SourceSheet> with KazumiDialogOwner {
             }
             if (group.hasResults) firstResultSource ??= group.name;
           }
+          final groups = groupsByName.values.toList();
+          // Wait for every search to settle so the badge does not hop around.
+          final recommendedSource = groups.any((group) => group.isSearching)
+              ? null
+              : SourceQualityTracker.instance.recommend(groups
+                  .where((group) => group.hasResults)
+                  .map((group) => group.name));
           return _SourceSheetView(
             keyword: _keyword,
-            groups: groupsByName.values.toList(),
+            groups: groups,
             firstResultSource: firstResultSource,
+            recommendedSource: recommendedSource,
             onSourceSearch: _showCustomKeyword,
             onSourceAliasSearch: _showAliasPicker,
             onRetry: _retry,

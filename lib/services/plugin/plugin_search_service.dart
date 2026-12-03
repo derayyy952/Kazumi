@@ -3,6 +3,7 @@ import 'package:kazumi/pages/info/info_controller.dart';
 import 'package:kazumi/plugins/plugins.dart';
 import 'package:kazumi/plugins/plugins_controller.dart';
 import 'package:kazumi/services/logging/logger.dart';
+import 'package:kazumi/services/network/source_quality.dart';
 import 'package:kazumi/services/plugin/rule_engine_models.dart';
 import 'package:kazumi/utils/async_session.dart';
 
@@ -10,10 +11,12 @@ class PluginSearchService {
   PluginSearchService({
     required this.infoController,
     required this.pluginsController,
-  });
+    SourceQualityTracker? qualityTracker,
+  }) : qualityTracker = qualityTracker ?? SourceQualityTracker.instance;
 
   final InfoController infoController;
   final PluginsController pluginsController;
+  final SourceQualityTracker qualityTracker;
   final RuleCancelToken _cancelToken = RuleCancelToken();
 
   /// Per-plugin sessions so a replacement query (alias/manual search)
@@ -75,6 +78,7 @@ class PluginSearchService {
     final session = _querySessions
         .putIfAbsent(plugin.name, AsyncSessionOwner.new)
         .begin();
+    final stopwatch = Stopwatch()..start();
     try {
       final result = await plugin.queryBangumi(
         keyword,
@@ -82,6 +86,8 @@ class PluginSearchService {
         cancelToken: _cancelToken,
       );
       if (_isCancelled || session.isStale) return;
+      // Record before publishing the status so observers see fresh stats.
+      qualityTracker.recordSearch(plugin.name, stopwatch.elapsed);
       infoController.pluginSearchStatus[plugin.name] =
           PluginSearchStatus.success;
       if (result.data.isNotEmpty) {
@@ -90,7 +96,18 @@ class PluginSearchService {
       infoController.pluginSearchResponseList.add(result);
     } catch (error) {
       if (_isCancelled || session.isStale) return;
+      _recordSearchQuality(plugin, error, stopwatch.elapsed);
       _handleSearchError(plugin, error);
+    }
+  }
+
+  /// No-result and captcha replies still prove the site answered, so they
+  /// count as latency samples; anything else is a failed attempt.
+  void _recordSearchQuality(Plugin plugin, Object error, Duration elapsed) {
+    if (error is NoResultException || error is CaptchaRequiredException) {
+      qualityTracker.recordSearch(plugin.name, elapsed);
+    } else {
+      qualityTracker.recordSearchFailure(plugin.name);
     }
   }
 

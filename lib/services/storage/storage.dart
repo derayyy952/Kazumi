@@ -28,6 +28,9 @@ class GStorage {
   static late Box<SearchHistory> searchHistory;
   static late Box<DownloadRecord> downloads;
 
+  /// Per-source network quality stats, keyed by plugin name.
+  static late Box<dynamic> sourceQuality;
+
   /// Hive directory path, initialized during init()
   static String? _hivePath;
 
@@ -159,6 +162,7 @@ class GStorage {
     shieldList = await _openBoxSafe<String>('shieldList');
     searchHistory = await _openBoxSafe<SearchHistory>('searchHistory');
     downloads = await _openBoxSafe<DownloadRecord>('downloads');
+    sourceQuality = await _openBoxSafe<dynamic>('sourceQuality');
     if (Platform.isIOS) {
       await rebaseIosDownloadPaths(downloads);
     }

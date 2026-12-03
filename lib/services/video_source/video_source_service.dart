@@ -25,11 +25,16 @@ class VideoSource {
   /// 解析视频源时确认的媒体格式提示
   final VideoSourceFormat format;
 
+  /// Time spent extracting the media URL, excluding one-time WebView setup.
+  /// Null for sources that were not resolved over the network.
+  final Duration? resolveDuration;
+
   const VideoSource({
     required this.url,
     required this.offset,
     required this.type,
     this.format = VideoSourceFormat.auto,
+    this.resolveDuration,
   });
 
   @override

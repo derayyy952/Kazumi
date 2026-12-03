@@ -14,6 +14,7 @@ import 'package:kazumi/services/video_source/services.dart';
 import 'package:kazumi/bean/dialog/dialog_helper.dart';
 import 'package:mobx/mobx.dart';
 import 'package:kazumi/services/logging/logger.dart';
+import 'package:kazumi/services/network/source_quality.dart';
 import 'package:kazumi/modules/bangumi/episode_item.dart';
 import 'package:kazumi/modules/comments/comment_item.dart';
 import 'package:kazumi/modules/comments/comment_response.dart';
@@ -602,6 +603,7 @@ abstract class _VideoPageController with Store implements Disposable {
       }
     });
 
+    var resolved = false;
     try {
       final source = await _videoSourceService!.resolve(
         url,
@@ -611,6 +613,12 @@ abstract class _VideoPageController with Store implements Disposable {
 
       if (session.isStale) {
         return;
+      }
+      resolved = true;
+      final resolveDuration = source.resolveDuration;
+      if (resolveDuration != null) {
+        SourceQualityTracker.instance
+            .recordResolve(currentPlugin.name, resolveDuration);
       }
       _finishLoading();
       KazumiLogger()
@@ -661,12 +669,17 @@ abstract class _VideoPageController with Store implements Disposable {
       if (session.isStale) {
         return;
       }
+      SourceQualityTracker.instance.recordResolveFailure(currentPlugin.name);
       _failLoading('视频解析超时，请重试');
     } on VideoSourceCancelledException {
       KazumiLogger().i('VideoPageController: video URL resolution cancelled');
     } catch (e) {
       if (session.isStale) {
         return;
+      }
+      // Player init errors land here too; only count resolver failures.
+      if (!resolved) {
+        SourceQualityTracker.instance.recordResolveFailure(currentPlugin.name);
       }
       _failLoading('视频解析失败：${e.toString()}');
     }
