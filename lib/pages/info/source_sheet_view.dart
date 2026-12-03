@@ -49,6 +49,12 @@ class _SourceSearchGroup {
     if (search != null) parts.add('检索平均 ${formatLatency(search.round())}');
     final resolve = stats.resolveLatencyEwmaMs;
     if (resolve != null) parts.add('解析平均 ${formatLatency(resolve.round())}');
+    final throughput = stats.throughputEwmaBps;
+    if (throughput != null) parts.add('视频速度 ${formatBitrate(throughput)}');
+    final headroom = stats.headroomEwma;
+    if (headroom != null) parts.add('码率余量 ${headroom.toStringAsFixed(1)}x');
+    final ttfb = stats.mediaTtfbEwmaMs;
+    if (ttfb != null) parts.add('视频首字节 ${formatLatency(ttfb.round())}');
     final reliability = stats.reliability;
     if (reliability != null) {
       parts.add('成功率 ${(reliability * 100).round()}%');
@@ -427,13 +433,20 @@ class _SourceSheetViewState extends State<_SourceSheetView> {
     };
   }
 
-  /// Colored dot for the overall tier plus this search's latency.
+  /// Colored dot for the overall tier, plus the measured video speed when
+  /// known (it best predicts smooth playback), else this search's latency.
   Widget _buildQualityBadge(_SourceSearchGroup group) {
     final tier = group.quality?.tier;
     if (tier == null || group.isSearching) return const SizedBox.shrink();
     final theme = Theme.of(context);
     final color = _tierColor(tier);
+    final throughput = group.quality?.throughputEwmaBps;
     final latency = group.searchLatencyMs;
+    final label = throughput != null
+        ? '↓${formatBitrate(throughput)}'
+        : latency != null
+        ? formatLatency(latency)
+        : null;
     return Padding(
       padding: const EdgeInsets.only(right: 8),
       child: Tooltip(
@@ -442,10 +455,10 @@ class _SourceSheetViewState extends State<_SourceSheetView> {
           mainAxisSize: MainAxisSize.min,
           children: [
             Icon(Icons.circle, size: 8, color: color),
-            if (latency != null) ...[
+            if (label != null) ...[
               const SizedBox(width: 4),
               Text(
-                formatLatency(latency),
+                label,
                 style: theme.textTheme.labelSmall?.copyWith(color: color),
               ),
             ],

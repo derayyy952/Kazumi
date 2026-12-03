@@ -22,6 +22,13 @@ class SourceQualityStats {
     this.searchFailure = 0,
     this.resolveSuccess = 0,
     this.resolveFailure = 0,
+    this.mediaTtfbEwmaMs,
+    this.throughputEwmaBps,
+    this.lastThroughputBps,
+    this.headroomEwma,
+    this.probeSuccess = 0,
+    this.probeFailure = 0,
+    this.lastProbeAtMs,
     this.updatedAtMs,
   });
 
@@ -33,10 +40,24 @@ class SourceQualityStats {
   static const double _searchWorstMs = 5000;
   static const double _resolveBestMs = 2000;
   static const double _resolveWorstMs = 15000;
+  static const double _ttfbBestMs = 200;
+  static const double _ttfbWorstMs = 3000;
 
-  static const double _searchWeight = 0.35;
-  static const double _resolveWeight = 0.40;
-  static const double _reliabilityWeight = 0.25;
+  // Download speed vs. the stream's bitrate: below 0.8x playback stalls,
+  // 2x or more leaves comfortable room for buffering ahead.
+  static const double _headroomWorst = 0.8;
+  static const double _headroomBest = 2.0;
+
+  // Used when the stream bitrate is unknown (e.g. plain MP4).
+  static const double _throughputWorstBps = 1e6;
+  static const double _throughputBestBps = 10e6;
+
+  // The video server's speed predicts smooth playback best, so it dominates.
+  static const double _searchWeight = 0.15;
+  static const double _resolveWeight = 0.20;
+  static const double _ttfbWeight = 0.10;
+  static const double _throughputWeight = 0.35;
+  static const double _reliabilityWeight = 0.20;
 
   /// Search request round trip to the source site (includes rule parsing).
   double? searchLatencyEwmaMs;
@@ -47,20 +68,49 @@ class SourceQualityStats {
   double? resolveLatencyEwmaMs;
   int? lastResolveLatencyMs;
 
+  /// Time to first byte from the video server (playlist or file).
+  double? mediaTtfbEwmaMs;
+
+  /// Measured download speed from the video server, in bits per second.
+  double? throughputEwmaBps;
+  int? lastThroughputBps;
+
+  /// Download speed divided by the stream bitrate, when the bitrate is known.
+  double? headroomEwma;
+
   int searchSuccess;
   int searchFailure;
   int resolveSuccess;
   int resolveFailure;
+  int probeSuccess;
+  int probeFailure;
+  int? lastProbeAtMs;
   int? updatedAtMs;
 
   int get totalAttempts =>
-      searchSuccess + searchFailure + resolveSuccess + resolveFailure;
+      searchSuccess +
+      searchFailure +
+      resolveSuccess +
+      resolveFailure +
+      probeSuccess +
+      probeFailure;
 
   /// Success rate with Laplace smoothing, or null without any attempts.
   double? get reliability {
     final total = totalAttempts;
     if (total == 0) return null;
-    return (searchSuccess + resolveSuccess + 1) / (total + 2);
+    return (searchSuccess + resolveSuccess + probeSuccess + 1) / (total + 2);
+  }
+
+  /// Score in 0..1 for the video server's download speed, or null.
+  double? get _throughputScore {
+    final headroom = headroomEwma;
+    if (headroom != null) {
+      return _linearScore(headroom, _headroomBest, _headroomWorst);
+    }
+    final throughput = throughputEwmaBps;
+    if (throughput == null) return null;
+    return _linearScore(throughput, _throughputBestBps, _throughputWorstBps);
   }
 
   /// Combined score in 0..100, or null when nothing was measured yet.
@@ -82,6 +132,16 @@ class SourceQualityStats {
           _resolveWeight *
           _linearScore(resolve, _resolveBestMs, _resolveWorstMs);
       weights += _resolveWeight;
+    }
+    final ttfb = mediaTtfbEwmaMs;
+    if (ttfb != null) {
+      weighted += _ttfbWeight * _linearScore(ttfb, _ttfbBestMs, _ttfbWorstMs);
+      weights += _ttfbWeight;
+    }
+    final throughput = _throughputScore;
+    if (throughput != null) {
+      weighted += _throughputWeight * throughput;
+      weights += _throughputWeight;
     }
     if (weights == 0) return null;
     final rate = reliability;
@@ -126,14 +186,36 @@ class SourceQualityStats {
     _touch();
   }
 
+  void addProbeSample({
+    required Duration ttfb,
+    required double throughputBps,
+    double? headroom,
+  }) {
+    mediaTtfbEwmaMs = _ewma(mediaTtfbEwmaMs, ttfb.inMilliseconds.toDouble());
+    throughputEwmaBps = _ewma(throughputEwmaBps, throughputBps);
+    lastThroughputBps = throughputBps.round();
+    if (headroom != null) headroomEwma = _ewma(headroomEwma, headroom);
+    probeSuccess++;
+    _touch();
+    lastProbeAtMs = updatedAtMs;
+  }
+
+  void addProbeFailure() {
+    probeFailure++;
+    _touch();
+    lastProbeAtMs = updatedAtMs;
+  }
+
   void _touch() => updatedAtMs = DateTime.now().millisecondsSinceEpoch;
 
   static double _ewma(double? previous, double sample) => previous == null
       ? sample
       : ewmaAlpha * sample + (1 - ewmaAlpha) * previous;
 
+  /// Maps [value] to 1.0 at [best] and 0.0 at [worst], clamped. Works for
+  /// both lower-is-better and higher-is-better ranges.
   static double _linearScore(double value, double best, double worst) =>
-      (1 - (value - best) / (worst - best)).clamp(0.0, 1.0);
+      ((value - worst) / (best - worst)).clamp(0.0, 1.0);
 
   Map<String, dynamic> toJson() => {
     'searchLatencyEwmaMs': searchLatencyEwmaMs,
@@ -144,6 +226,13 @@ class SourceQualityStats {
     'searchFailure': searchFailure,
     'resolveSuccess': resolveSuccess,
     'resolveFailure': resolveFailure,
+    'mediaTtfbEwmaMs': mediaTtfbEwmaMs,
+    'throughputEwmaBps': throughputEwmaBps,
+    'lastThroughputBps': lastThroughputBps,
+    'headroomEwma': headroomEwma,
+    'probeSuccess': probeSuccess,
+    'probeFailure': probeFailure,
+    'lastProbeAtMs': lastProbeAtMs,
     'updatedAtMs': updatedAtMs,
   };
 
@@ -159,6 +248,13 @@ class SourceQualityStats {
       searchFailure: asInt(json['searchFailure']) ?? 0,
       resolveSuccess: asInt(json['resolveSuccess']) ?? 0,
       resolveFailure: asInt(json['resolveFailure']) ?? 0,
+      mediaTtfbEwmaMs: asDouble(json['mediaTtfbEwmaMs']),
+      throughputEwmaBps: asDouble(json['throughputEwmaBps']),
+      lastThroughputBps: asInt(json['lastThroughputBps']),
+      headroomEwma: asDouble(json['headroomEwma']),
+      probeSuccess: asInt(json['probeSuccess']) ?? 0,
+      probeFailure: asInt(json['probeFailure']) ?? 0,
+      lastProbeAtMs: asInt(json['lastProbeAtMs']),
       updatedAtMs: asInt(json['updatedAtMs']),
     );
   }
@@ -232,6 +328,35 @@ class SourceQualityTracker {
   void recordResolveFailure(String sourceName) =>
       _update(sourceName, (stats) => stats.addResolveFailure());
 
+  void recordProbe(
+    String sourceName, {
+    required Duration ttfb,
+    required double throughputBps,
+    double? headroom,
+  }) => _update(
+    sourceName,
+    (stats) => stats.addProbeSample(
+      ttfb: ttfb,
+      throughputBps: throughputBps,
+      headroom: headroom,
+    ),
+  );
+
+  void recordProbeFailure(String sourceName) =>
+      _update(sourceName, (stats) => stats.addProbeFailure());
+
+  /// Whether enough time passed since this source's last speed test, so
+  /// switching episodes does not re-download test data every time.
+  bool shouldProbe(
+    String sourceName, {
+    Duration minInterval = const Duration(minutes: 10),
+  }) {
+    final last = statsFor(sourceName)?.lastProbeAtMs;
+    if (last == null) return true;
+    final elapsed = DateTime.now().millisecondsSinceEpoch - last;
+    return elapsed >= minInterval.inMilliseconds;
+  }
+
   /// Picks the best-scoring source among [candidates].
   ///
   /// Returns null unless at least two candidates have a score: with a single
@@ -273,6 +398,11 @@ class SourceQualityTracker {
 String formatLatency(int milliseconds) => milliseconds < 1000
     ? '${milliseconds}ms'
     : '${(milliseconds / 1000).toStringAsFixed(milliseconds < 10000 ? 1 : 0)}s';
+
+/// Formats a bit rate for compact display, e.g. `850Kbps` or `5.2Mbps`.
+String formatBitrate(num bitsPerSecond) => bitsPerSecond < 1e6
+    ? '${(bitsPerSecond / 1e3).round()}Kbps'
+    : '${(bitsPerSecond / 1e6).toStringAsFixed(bitsPerSecond < 1e8 ? 1 : 0)}Mbps';
 
 /// Rounds a score for display, guarding against NaN.
 int displayScore(double score) =>

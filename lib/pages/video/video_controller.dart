@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:dio/dio.dart' show CancelToken;
 import 'package:flutter_modular/flutter_modular.dart';
 import 'package:kazumi/modules/roads/road_module.dart';
 import 'package:kazumi/pages/video/video_playback_args.dart';
@@ -14,6 +15,7 @@ import 'package:kazumi/services/video_source/services.dart';
 import 'package:kazumi/bean/dialog/dialog_helper.dart';
 import 'package:mobx/mobx.dart';
 import 'package:kazumi/services/logging/logger.dart';
+import 'package:kazumi/services/network/media_probe.dart';
 import 'package:kazumi/services/network/source_quality.dart';
 import 'package:kazumi/modules/bangumi/episode_item.dart';
 import 'package:kazumi/modules/comments/comment_item.dart';
@@ -112,6 +114,14 @@ abstract class _VideoPageController with Store implements Disposable {
   // owners. Manual danmaku selection can cancel auto danmaku without touching
   // playback; comment refreshes never cancel playback.
   final AsyncSessionOwner _playbackSessions = AsyncSessionOwner();
+
+  /// Cancels the running video server speed test, if any.
+  CancelToken? _mediaProbeToken;
+
+  /// Lets the player get its first buffer before the speed test competes
+  /// with it for bandwidth.
+  static const _mediaProbeDelay = Duration(seconds: 3);
+  static const _mediaProbeTimeout = Duration(seconds: 25);
   final AsyncSessionOwner _danmakuSessions = AsyncSessionOwner();
   final AsyncSessionOwner _commentSessions = AsyncSessionOwner();
 
@@ -423,6 +433,8 @@ abstract class _VideoPageController with Store implements Disposable {
     required PlayerController playerController,
   }) async {
     final session = _playbackSessions.begin();
+    _mediaProbeToken?.cancel();
+    _mediaProbeToken = null;
     final selection = VideoEpisodeSelection(
       episode: episode,
       road: currentRoad,
@@ -662,6 +674,7 @@ abstract class _VideoPageController with Store implements Disposable {
           road: resolvedEpisode.roadIndex,
         );
         unawaited(_loadPlaybackDanmaku(playerController, params, session));
+        _startMediaProbe(params, session);
       } else if (session.isActive) {
         _playbackSessions.cancel();
       }
@@ -683,6 +696,61 @@ abstract class _VideoPageController with Store implements Disposable {
       }
       _failLoading('视频解析失败：${e.toString()}');
     }
+  }
+
+  /// Measures the video server's speed for this source in the background and
+  /// feeds the result into [SourceQualityTracker].
+  void _startMediaProbe(PlaybackInitParams params, AsyncSession session) {
+    _mediaProbeToken?.cancel();
+    _mediaProbeToken = null;
+    final tracker = SourceQualityTracker.instance;
+    final pluginName = params.pluginName;
+    if (!tracker.shouldProbe(pluginName)) return;
+    final token = _mediaProbeToken = CancelToken();
+    bool abandoned() => session.isStale || token.isCancelled;
+
+    unawaited(() async {
+      await Future<void>.delayed(_mediaProbeDelay);
+      if (abandoned()) return;
+      try {
+        final result = await MediaProbeService()
+            .probe(
+              params.videoUrl,
+              headers: params.httpHeaders,
+              cancelToken: token,
+            )
+            .timeout(_mediaProbeTimeout);
+        if (abandoned()) return;
+        tracker.recordProbe(
+          pluginName,
+          ttfb: result.ttfb,
+          throughputBps: result.throughputBps,
+          headroom: result.headroom,
+        );
+        final headroom = result.headroom;
+        _addLog(
+          '[测速] $pluginName 首字节 ${formatLatency(result.ttfb.inMilliseconds)}'
+          '，下载速度 ${formatBitrate(result.throughputBps)}'
+          '${headroom == null ? '' : '，码率余量 ${headroom.toStringAsFixed(1)}x'}',
+        );
+        KazumiLogger().i('VideoPageController: media probe $result');
+      } on TimeoutException {
+        token.cancel('probe timeout');
+        if (session.isStale) return;
+        tracker.recordProbeFailure(pluginName);
+        _addLog('[测速] $pluginName 测速超时');
+      } catch (error) {
+        if (abandoned()) return;
+        tracker.recordProbeFailure(pluginName);
+        _addLog('[测速] $pluginName 测速失败：$error');
+        KazumiLogger().w('VideoPageController: media probe failed',
+            error: error);
+      }
+    }());
+  }
+
+  void _addLog(String message) {
+    if (!_logStreamController.isClosed) _logStreamController.add(message);
   }
 
   void _resetEpisodeComments() {
@@ -758,6 +826,8 @@ abstract class _VideoPageController with Store implements Disposable {
   void dispose() {
     unawaited(fullscreen.close());
     _playbackSessions.cancel();
+    _mediaProbeToken?.cancel();
+    _mediaProbeToken = null;
     _danmakuSessions.cancel();
     _commentSessions.cancel();
     _logSubscription?.cancel();
